@@ -58,3 +58,11 @@ CONFIG_AUDIO_DECODER_MP3_SUPPORT=n
 # OTA: bila program baru gagal jalan (restart sebelum ditandai sehat), bootloader
 # otomatis kembali ke program lama. Tabel partisi punya ota_0 dan ota_1.
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# Task watchdog: pengenal suara (speaker_id) dan OTA/TLS memakai CPU core 1 beberapa detik
+# (log: warna suara sampai 5,6 detik) sehingga tugas IDLE1 tidak kebagian dan watchdog 5 detik
+# berbunyi. Beri batas 20 detik supaya kerja berat yang wajar tidak dianggap macet.
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=20
+
+# Kotak hitam (robot_stats): daftar tugas yang sedang sibuk saat robot jatuh.
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
