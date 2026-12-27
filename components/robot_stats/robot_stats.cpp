@@ -4,6 +4,13 @@
  *   EVT|<jenis>|<rssi>|<ram_bebas>|<ws 0/1>[|<keterangan>]
  * Keterangan: wifi_putus -> "r<kode alasan Wi-Fi>";
  *             gemini_putus -> "<sumber>:<errno>:<kode tutup>:<lama sesi detik>:<aktivitas>"
+ *
+ * "Catatan terakhir" (kotak hitam): tiap 0,1 detik robot menyimpan beberapa angka kecil di memori RTC
+ * (selamat dari restart watchdog/crash). Setelah nyala lagi, angka itu dikirim sebagai kejadian:
+ *   wd_<wajah>_s<n>_a<n>  -> wajah saat jatuh (bicara/mikir/tidur/lain);
+ *                            s = berapa kali 0,1 detik berturut-turut tugas "speaker_id" tidak istirahat,
+ *                            a = sama untuk tugas "audio_task". Angka besar (mis. 50) = tugas itu menghabiskan CPU.
+ *   wd_naik_<n>s          -> robot sudah menyala berapa detik sebelum jatuh.
  */
 #include "robot_stats.h"
 
@@ -17,6 +24,7 @@
 #include "esp_event.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "esp_attr.h"
 #include "esp_ota_ops.h"
 #include "esp_heap_caps.h"
 #include "uart_control.h"
@@ -32,6 +40,57 @@ static volatile int s_close_code = 0;
 static volatile int64_t s_ws_up_since_us = 0;
 static volatile int32_t s_mic_peak = 0;   /* puncak |sampel| dalam jendela 1 menit */
 static volatile int32_t s_mic_clip = 0;   /* jumlah sampel >= 32000 (nyaris pecah) */
+
+/* ---- Kotak hitam: bertahan lewat restart (memori RTC tidak dihapus saat watchdog/crash) ---- */
+typedef struct {
+    uint32_t magic;
+    uint32_t up_s;        /* detik sejak nyala pada sampel terakhir */
+    uint16_t sid_run;     /* x0,1 detik berturut-turut speaker_id tidak istirahat */
+    uint16_t aud_run;     /* idem audio_task */
+    uint8_t face;         /* wajah (face_get_state) pada sampel terakhir */
+    uint8_t ws;           /* Gemini tersambung? */
+    uint8_t pad0;
+    uint8_t pad1;
+} crumb_t;
+static const uint32_t CRUMB_MAGIC = 0x4B524F42u;
+static RTC_NOINIT_ATTR crumb_t s_crumb;
+static crumb_t s_prev;            /* salinan dari nyala sebelumnya */
+static bool s_prev_ok = false;
+
+/* Jalan sebelum app_main: ambil catatan nyala sebelumnya, lalu mulai catatan baru. */
+static void __attribute__((constructor)) crumb_capture(void)
+{
+    if (s_crumb.magic == CRUMB_MAGIC) {
+        s_prev = s_crumb;
+        s_prev_ok = true;
+    }
+    memset(&s_crumb, 0, sizeof(s_crumb));
+    s_crumb.magic = CRUMB_MAGIC;
+}
+
+static bool task_busy(const char *name)
+{
+    TaskHandle_t h = xTaskGetHandle(name);
+    if (!h) return false;
+    const eTaskState st = eTaskGetState(h);
+    return st == eRunning || st == eReady;
+}
+
+static void crumb_task(void *arg)
+{
+    (void)arg;
+    uint16_t sid = 0, aud = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        if (task_busy("speaker_id")) { if (sid < 999) ++sid; } else sid = 0;
+        if (task_busy("audio_task")) { if (aud < 999) ++aud; } else aud = 0;
+        s_crumb.up_s = (uint32_t)(esp_timer_get_time() / 1000000LL);
+        s_crumb.sid_run = sid;
+        s_crumb.aud_run = aud;
+        s_crumb.face = (uint8_t)face_get_state();
+        s_crumb.ws = s_ws_up ? 1 : 0;
+    }
+}
 
 static int current_rssi(int *channel)
 {
@@ -63,6 +122,28 @@ static const char *activity_name(void)
         case FACE_SLEEP:    return "tidur";
         default:            return "lain";
     }
+}
+
+static const char *face_name_of(uint8_t f)
+{
+    if (f == (uint8_t)FACE_SPEAKING) return "bicara";
+    if (f == (uint8_t)FACE_THINKING) return "mikir";
+    if (f == (uint8_t)FACE_SLEEP)    return "tidur";
+    return "lain";
+}
+
+/* Kirim catatan kotak hitam jika nyala ini akibat watchdog/crash. */
+static void report_crumb(esp_reset_reason_t r)
+{
+    const bool bad = (r == ESP_RST_TASK_WDT || r == ESP_RST_INT_WDT || r == ESP_RST_WDT || r == ESP_RST_PANIC);
+    if (!bad || !s_prev_ok) return;
+    char kind[28];
+    snprintf(kind, sizeof(kind), "wd_%s_s%u_a%u", face_name_of(s_prev.face),
+             (unsigned)s_prev.sid_run, (unsigned)s_prev.aud_run);
+    send_event(kind, "");
+    unsigned up = s_prev.up_s > 99999u ? 99999u : (unsigned)s_prev.up_s;
+    snprintf(kind, sizeof(kind), "wd_naik_%us", up);
+    send_event(kind, "");
 }
 
 static void send_stat(void)
@@ -122,7 +203,9 @@ static void stats_task(void *arg)
 {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(8000));
-    send_event(reset_name(esp_reset_reason()), "");
+    const esp_reset_reason_t rr = esp_reset_reason();
+    send_event(reset_name(rr), "");
+    report_crumb(rr);
     s_wifi_drop_pending = 0;
     int ticks = 52;   /* laporan pertama beberapa detik setelah boot */
     for (;;) {
@@ -150,6 +233,9 @@ void robot_stats_start(void)
         ESP_LOGW(TAG, "Task laporan tidak bisa dibuat");
         s_started = false;
     }
+    /* Kotak hitam: prioritas tinggi supaya tetap sempat mencatat walau tugas lain sibuk. Murah (10x/detik). */
+    if (xTaskCreate(crumb_task, "crumb", 2560, NULL, 22, NULL) != pdPASS)
+        ESP_LOGW(TAG, "Catatan terakhir (kotak hitam) tidak bisa dimulai");
 }
 
 void robot_stats_ws_state(bool connected)
