@@ -11,6 +11,8 @@
  *                            s = berapa kali 0,1 detik berturut-turut tugas "speaker_id" tidak istirahat,
  *                            a = sama untuk tugas "audio_task". Angka besar (mis. 50) = tugas itu menghabiskan CPU.
  *   wd_naik_<n>s          -> robot sudah menyala berapa detik sebelum jatuh.
+ *   wd_t1_<tugas>_<n>, wd_t2_<tugas>_<n> -> dua tugas yang paling lama tidak istirahat (tidak "blocked")
+ *                            tepat sebelum jatuh; n x0,1 detik berturut-turut. Ini pelaku utamanya.
  */
 #include "robot_stats.h"
 
@@ -51,6 +53,10 @@ typedef struct {
     uint8_t ws;           /* Gemini tersambung? */
     uint8_t pad0;
     uint8_t pad1;
+    char n1[12];          /* tugas paling lama tidak istirahat */
+    char n2[12];          /* tugas kedua */
+    uint16_t r1;
+    uint16_t r2;
 } crumb_t;
 static const uint32_t CRUMB_MAGIC = 0x4B524F42u;
 static RTC_NOINIT_ATTR crumb_t s_crumb;
@@ -76,6 +82,57 @@ static bool task_busy(const char *name)
     return st == eRunning || st == eReady;
 }
 
+#if configUSE_TRACE_FACILITY
+#define CRUMB_MAXT 48
+static TaskStatus_t s_st[CRUMB_MAXT];
+static TaskHandle_t s_prev_h[CRUMB_MAXT];
+static uint16_t s_prev_run[CRUMB_MAXT];
+static size_t s_prev_n = 0;
+
+/* Hitung berapa sampel berturut-turut tiap tugas (prioritas > 0) tidak istirahat; simpan dua terbesar. */
+static void crumb_scan_tasks(void)
+{
+    const UBaseType_t n = uxTaskGetSystemState(s_st, CRUMB_MAXT, NULL);
+    if (n == 0) return;
+    static TaskHandle_t new_h[CRUMB_MAXT];
+    static uint16_t new_run[CRUMB_MAXT];
+    size_t cnt = 0;
+    int best1 = -1, best2 = -1;
+    for (UBaseType_t i = 0; i < n && cnt < CRUMB_MAXT; ++i) {
+        const TaskStatus_t &t = s_st[i];
+        const bool busy = (t.eCurrentState == eRunning || t.eCurrentState == eReady) && t.uxCurrentPriority > 0;
+        uint16_t run = 0;
+        if (busy) {
+            run = 1;
+            for (size_t k = 0; k < s_prev_n; ++k) {
+                if (s_prev_h[k] == t.xHandle) { run = (uint16_t)(s_prev_run[k] + 1); break; }
+            }
+            if (run > 999) run = 999;
+        }
+        new_h[cnt] = t.xHandle;
+        new_run[cnt] = run;
+        if (run > 0 && strcmp(t.pcTaskName, "crumb") != 0) {
+            if (best1 < 0 || run > new_run[best1]) { best2 = best1; best1 = (int)cnt; }
+            else if (best2 < 0 || run > new_run[best2]) { best2 = (int)cnt; }
+        }
+        ++cnt;
+    }
+    memcpy(s_prev_h, new_h, cnt * sizeof(new_h[0]));
+    memcpy(s_prev_run, new_run, cnt * sizeof(new_run[0]));
+    s_prev_n = cnt;
+
+    auto nameOf = [&](int idx, char *dst, uint16_t *runDst) {
+        if (idx < 0) { dst[0] = '\0'; *runDst = 0; return; }
+        for (UBaseType_t i = 0; i < n; ++i) {
+            if (s_st[i].xHandle == new_h[idx]) { strlcpy(dst, s_st[i].pcTaskName, 12); break; }
+        }
+        *runDst = new_run[idx];
+    };
+    nameOf(best1, s_crumb.n1, &s_crumb.r1);
+    nameOf(best2, s_crumb.n2, &s_crumb.r2);
+}
+#endif
+
 static void crumb_task(void *arg)
 {
     (void)arg;
@@ -84,6 +141,9 @@ static void crumb_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(100));
         if (task_busy("speaker_id")) { if (sid < 999) ++sid; } else sid = 0;
         if (task_busy("audio_task")) { if (aud < 999) ++aud; } else aud = 0;
+#if configUSE_TRACE_FACILITY
+        crumb_scan_tasks();
+#endif
         s_crumb.up_s = (uint32_t)(esp_timer_get_time() / 1000000LL);
         s_crumb.sid_run = sid;
         s_crumb.aud_run = aud;
@@ -144,6 +204,15 @@ static void report_crumb(esp_reset_reason_t r)
     unsigned up = s_prev.up_s > 99999u ? 99999u : (unsigned)s_prev.up_s;
     snprintf(kind, sizeof(kind), "wd_naik_%us", up);
     send_event(kind, "");
+    /* Nama tugas dipotong 9 huruf supaya muat di halaman DevKit (19 huruf). */
+    if (s_prev.n1[0]) {
+        snprintf(kind, sizeof(kind), "wd_t1_%.9s_%u", s_prev.n1, (unsigned)s_prev.r1);
+        send_event(kind, "");
+    }
+    if (s_prev.n2[0]) {
+        snprintf(kind, sizeof(kind), "wd_t2_%.9s_%u", s_prev.n2, (unsigned)s_prev.r2);
+        send_event(kind, "");
+    }
 }
 
 static void send_stat(void)
@@ -234,7 +303,7 @@ void robot_stats_start(void)
         s_started = false;
     }
     /* Kotak hitam: prioritas tinggi supaya tetap sempat mencatat walau tugas lain sibuk. Murah (10x/detik). */
-    if (xTaskCreate(crumb_task, "crumb", 2560, NULL, 22, NULL) != pdPASS)
+    if (xTaskCreate(crumb_task, "crumb", 4096, NULL, 22, NULL) != pdPASS)
         ESP_LOGW(TAG, "Catatan terakhir (kotak hitam) tidak bisa dimulai");
 }
 
