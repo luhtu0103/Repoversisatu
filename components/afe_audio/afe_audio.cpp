@@ -22,6 +22,14 @@ static bool ready = false;
 static uint32_t feed_fail_count = 0;
 static uint32_t fetch_fail_count = 0;
 
+/* ---- Penguatan suara mic (boleh diubah) ----
+ * Tujuan: suara orang yang jauh / obrolan latar tidak ikut "dikeraskan" sampai terdengar seperti bicara ke robot.
+ * Kalau suara pengguna jadi terlalu pelan sampai Gemini tidak menangkap, naikkan lagi
+ * (versi lama: AGC_COMPRESSION_DB=12, AGC_TARGET_DBFS=3, LINEAR_GAIN=2.0). */
+#define AGC_COMPRESSION_DB 6
+#define AGC_TARGET_DBFS 6
+#define AFE_LINEAR_GAIN 1.2f
+
 bool afe_audio_init(void)
 {
     if (ready) return true;
@@ -48,9 +56,9 @@ bool afe_audio_init(void)
     afe_config->vad_init = true;
     afe_config->agc_init = true;
     afe_config->agc_mode = AFE_AGC_MODE_WEBRTC;
-    afe_config->agc_compression_gain_db = 12;
-    afe_config->agc_target_level_dbfs = 3;
-    afe_config->afe_linear_gain = 2.0f;
+    afe_config->agc_compression_gain_db = AGC_COMPRESSION_DB;
+    afe_config->agc_target_level_dbfs = AGC_TARGET_DBFS;
+    afe_config->afe_linear_gain = AFE_LINEAR_GAIN;
     afe_config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
     afe_config->fixed_output_channel = true;
 
@@ -110,8 +118,9 @@ bool afe_audio_init(void)
 
     afe_handle->print_pipeline(afe_data);
     ready = true;
-    ESP_LOGI(TAG, "AFE READY: 16kHz mono feed=%u samples fetch=%u samples; NS=ON AGC=ON (compression gain=12 dB, linear gain=2.0x) VAD=ON AEC=OFF",
-             (unsigned)feed_samples, (unsigned)fetch_samples);
+    ESP_LOGI(TAG, "AFE READY: 16kHz mono feed=%u samples fetch=%u samples; NS=ON AGC=ON (compression gain=%d dB, target=-%d dBFS, linear gain=%.1fx) VAD=ON AEC=OFF",
+             (unsigned)feed_samples, (unsigned)fetch_samples,
+             (int)AGC_COMPRESSION_DB, (int)AGC_TARGET_DBFS, (double)AFE_LINEAR_GAIN);
     return true;
 }
 
